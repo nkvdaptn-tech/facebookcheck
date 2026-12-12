@@ -1,7 +1,7 @@
 import re
 import os
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin, parse_qs
 import requests
 import yt_dlp
 
@@ -10,6 +10,35 @@ TZ = timezone(timedelta(hours=7))
 def allowed(url):
     p = urlparse(url)
     return p.scheme == 'https' and (p.hostname == 'facebook.com' or (p.hostname or '').endswith('.facebook.com') or p.hostname == 'fb.watch') and not p.username and not p.password and p.port in (None, 443)
+
+def profile_url(url):
+    if not url or not allowed(url): return False
+    p = urlparse(url)
+    path = p.path.strip('/')
+    if path == 'profile.php': return bool(parse_qs(p.query).get('id'))
+    return bool(re.fullmatch(r'[A-Za-z0-9.]+', path)) and path.lower() not in {'watch','reel','reels','video','videos','share','login','login.php','home.php','groups','pages','help','search','marketplace','photo.php','story.php','permalink.php','index.php','privacy','policies','checkpoint','recover','settings'}
+
+def close_prompt(page):
+    for label in ('Close','Dismiss','Not now','Đóng','Lúc khác'):
+        try:
+            btn = page.get_by_role('dialog').get_by_role('button', name=label, exact=True).first
+            if btn.is_visible(): btn.click(timeout=1000)
+        except Exception: pass
+
+def author_link(page, name):
+    if not name: return None
+    candidates = page.locator('a[href]').evaluate_all("""(links, name) => links.filter(a => {
+        const norm = s => (s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+        const labels = [a.innerText, a.getAttribute('aria-label'), ...Array.from(a.querySelectorAll('img')).map(i => i.alt)];
+        return labels.some(x => norm(x) === norm(name));
+    }).map(a => a.href)""", name)
+    valid = list(dict.fromkeys(u for u in candidates if profile_url(u)))
+    return valid[0] if len(valid) == 1 else None
+
+def read_followers(text):
+    pattern = r'(?<![\w.,])([0-9]+(?:[.,][0-9]+)*(?:\s*(?:K|M|B|triệu|nghìn|ngàn))?)\s+(?:người theo dõi|followers?)\b'
+    values = list(dict.fromkeys(m.group(1).strip() for m in re.finditer(pattern, text, re.I)))
+    return values[0] + ' (hiển thị)' if len(values) == 1 else None
 
 def inspect(url):
     if not allowed(url):
@@ -45,12 +74,9 @@ def inspect(url):
                 try:
                     page = browser.new_page(locale='en-US')
                     page.goto(url, wait_until='domcontentloaded', timeout=20000)
-                    for label in ('Close','Dismiss','Not now'):
-                        try:
-                            dialog = page.get_by_role('dialog')
-                            btn = dialog.get_by_role('button', name=label, exact=True).first
-                            if btn.is_visible(): btn.click(timeout=1000)
-                        except Exception: pass
+                    close_prompt(page)
+                    try: page.wait_for_timeout(2500)
+                    except Exception: pass
                     # Only use explicit video metadata, not arbitrary page-wide counts.
                     for key, selector in [('views','meta[itemprop="interactionCount"]')]:
                         if data[key] is None:
@@ -63,17 +89,33 @@ def inspect(url):
                             if value:
                                 dt = datetime.fromisoformat(value.replace('Z','+00:00'))
                                 if dt.tzinfo: data['timestamp'] = dt.timestamp()
-                    # Read profile only when extractor identifies its URL.
-                    if profile and allowed(profile) and data['followers'] is None:
+                    # Resolve the author's named link or avatar, not a random profile.
+                    if not profile_url(profile):
+                        profile = author_link(page, data['name'])
+                    if profile_url(profile):
+                        print('[Facebook] Author profile:', profile, flush=True)
                         page.goto(profile, wait_until='domcontentloaded', timeout=20000)
-                        header = page.get_by_role('main').first
-                        if header.count():
-                            lines = header.inner_text(timeout=3000).splitlines()[:12]
-                            matches = [m.group(1) for line in lines if (m := re.fullmatch(r'\s*([\d,.]+\s*[KMB]?)\s+followers\s*', line, re.I))]
-                            if len(matches)==1: data['followers'] = matches[0] + ' (hiển thị)'
+                        close_prompt(page)
+                        page.wait_for_timeout(2500)
+                        if profile_url(page.url):
+                            path = urlparse(page.url).path.strip('/')
+                            if path != 'profile.php' and not path.isdigit():
+                                data['username'] = path
+                            if data['followers'] is None:
+                                main = page.get_by_role('main').first
+                                if main.count():
+                                    text = main.inner_text(timeout=5000)
+                                else:
+                                    text = page.locator('body').inner_text(timeout=5000)
+                                # Limit to the header and require the known author name.
+                                header = '\n'.join(text.splitlines()[:25])
+                                if data['name'] and data['name'].casefold() in header.casefold():
+                                    data['followers'] = read_followers(header)
+                    else:
+                        print('[Facebook] No unambiguous author profile link', flush=True)
                 finally: browser.close()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[Facebook] Browser error:", type(e).__name__, str(e)[:300], flush=True)
     return data
 
 def format_result(data):
